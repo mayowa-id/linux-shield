@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+usage() {
+  echo 'Usage: linuxshield {audit|plan|apply|verify|rollback} --limit HOST [--inventory FILE] [--lynis | --run-id ID]'
+}
+die() { echo "$*" >&2; exit 2; }
+
+action=${1:-}
+case "$action" in
+  -h|--help) usage; exit 0 ;;
+  audit|plan|apply|verify|rollback) shift ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+inventory="$root/inventory/hosts.yml"
+host=""
+run_id=""
+lynis=false
+while (( $# )); do
+  case "$1" in
+    --limit|--inventory|--run-id)
+      (( $# >= 2 )) || die "Missing value for $1"
+      case "$1" in
+        --limit) host=$2 ;;
+        --inventory) inventory=$2 ;;
+        --run-id) run_id=$2 ;;
+      esac
+      shift 2 ;;
+    --lynis) lynis=true; shift ;;
+    *) die "Unknown option: $1" ;;
+  esac
+done
+
+[[ "$host" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ && "$host" != all &&
+   "$host" != ungrouped && "$host" != linuxshield ]] || die 'Specify one inventory hostname with --limit'
+[[ -r "$inventory" ]] || die "Cannot read inventory: $inventory"
+[[ "$lynis" == false || "$action" == audit ]] || die '--lynis requires audit'
+if [[ "$action" == rollback ]]; then
+  [[ "$run_id" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$ ]] || die 'Rollback requires a valid --run-id'
+else
+  [[ -z "$run_id" ]] || die '--run-id requires rollback'
+fi
+
+inventory=$(realpath -- "$inventory")
+export ANSIBLE_CONFIG="$root/ansible.cfg"
+cd -- "$root"
+umask 077
+mkdir -p .linuxshield
+if [[ "$action" == apply || "$action" == rollback ]]; then
+  exec 9>".linuxshield/$host.lock"
+  flock -n 9 || die "Another operation is running for $host on this controller"
+fi
+output=$(mktemp -d "$root/.linuxshield/$host-$action-XXXXXXXX")
+echo "Run output: $output"
+python3 - "$output" "$action" "$run_id" "$lynis" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+output, action, run_id, lynis = sys.argv[1:]
+directory = Path(output)
+(directory / "vars.json").write_text(json.dumps({
+    "linuxshield_action": action,
+    "linuxshield_run_id": run_id,
+    "linuxshield_lynis": lynis == "true",
+    "linuxshield_report_path": str(directory / "report.json"),
+}))
+PY
+
+options=()
+if [[ "$action" == plan ]]; then options+=(--check); fi
+ansible-playbook -i "$inventory" --limit "$host" --extra-vars "@$output/vars.json" \
+  "${options[@]}" playbooks/linuxshield.yml 2>&1 | tee "$output/ansible.log"
+[[ -s "$output/report.json" ]] || die 'No report generated. Check the hostname, inventory, and run output.'

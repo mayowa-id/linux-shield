@@ -1,0 +1,93 @@
+---
+- name: Validate operation and target
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - linuxshield_action in ['audit', 'plan', 'apply', 'verify', 'rollback']
+      - linuxshield_action not in ['apply', 'rollback'] or linuxshield_console_ready | default(false) | bool
+      - ansible_user is defined
+      - ansible_ssh_private_key_file is defined
+      - linuxshield_zone is defined
+      - linuxshield_interface is defined
+    fail_msg: Select one lab host and configure its key, interface, zone, and console access.
+
+- name: Gather facts
+  ansible.builtin.setup:
+    gather_subset:
+      - '!all'
+
+- name: Validate supported distribution
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'RedHat'
+      - ansible_facts.distribution_major_version == '9'
+
+- name: Check fresh administrative access before apply
+  ansible.builtin.include_tasks: access.yml
+  when: linuxshield_action == 'apply' and not ansible_check_mode
+
+- name: Execute baseline operation
+  block:
+    - name: Run baseline engine
+      ansible.builtin.script:
+        cmd: >-
+          baseline.py
+          {{ ('plan' if ansible_check_mode and linuxshield_action in ['apply', 'rollback'] else linuxshield_action) | quote }}
+          {{ ansible_user | quote }}
+          {{ linuxshield_zone | quote }}
+          {{ linuxshield_interface | quote }}
+          {{ linuxshield_remove_service | default('') | quote }}
+          {{ linuxshield_run_id | default('') | quote }}
+          {{ (linuxshield_lynis | default(false) | bool) | ternary('yes', 'no') }}
+          {{ ansible_facts.env.SSH_CONNECTION | default('') | quote }}
+        executable: /usr/bin/python3
+      become: true
+      check_mode: false
+      register: linuxshield_result
+      changed_when: linuxshield_result.rc == 0 and ((linuxshield_result.stdout | from_json).changed | bool)
+
+    - name: Decode baseline report
+      ansible.builtin.set_fact:
+        linuxshield_report: "{{ linuxshield_result.stdout | from_json }}"
+
+    - name: Check fresh administrative access after operation
+      ansible.builtin.include_tasks: access.yml
+      when: linuxshield_action in ['apply', 'verify', 'rollback'] and not ansible_check_mode
+
+  rescue:
+    - name: Restore changes after controller verification failed
+      ansible.builtin.script:
+        cmd: >-
+          baseline.py rollback {{ ansible_user | quote }} {{ linuxshield_zone | quote }}
+          {{ linuxshield_interface | quote }} {{ linuxshield_remove_service | default('') | quote }}
+          {{ linuxshield_report.run_id | quote }} no
+          {{ ansible_facts.env.SSH_CONNECTION | default('') | quote }}
+        executable: /usr/bin/python3
+      become: true
+      when:
+        - linuxshield_action == 'apply'
+        - linuxshield_report is defined
+        - linuxshield_report.changed | bool
+
+    - name: Report failed operation
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_result.msg | default('Operation failed') }} {{ linuxshield_result.stdout | default('') }}"
+
+- name: Print baseline report
+  ansible.builtin.debug:
+    var: linuxshield_report
+
+- name: Save controller report
+  ansible.builtin.copy:
+    content: >-
+      {{ linuxshield_report | combine({'fresh_admin_access': (linuxshield_action in ['apply', 'verify', 'rollback'] and not ansible_check_mode)}) | to_nice_json }}
+    dest: "{{ linuxshield_report_path }}"
+    mode: '0600'
+  delegate_to: localhost
+  check_mode: false
+  when: linuxshield_report_path is defined
+
+- name: Enforce verify result
+  ansible.builtin.assert:
+    that: linuxshield_report.passed
+  when: linuxshield_action == 'verify'

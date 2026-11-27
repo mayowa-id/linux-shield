@@ -1,0 +1,30 @@
+---
+- name: Open a new SSH session and exercise sudo
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -F
+      - /dev/null
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=yes
+      - -o
+      - ControlPath=none
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - IdentitiesOnly=yes
+      - -o
+      - PreferredAuthentications=publickey
+      - -i
+      - "{{ hostvars[inventory_hostname].ansible_ssh_private_key_file | expanduser }}"
+      - -p
+      - "{{ hostvars[inventory_hostname].ansible_port | default(22) | string }}"
+      - -l
+      - "{{ hostvars[inventory_hostname].ansible_user }}"
+      - --
+      - "{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}"
+      - sudo -n true
+  delegate_to: localhost
+  changed_when: false

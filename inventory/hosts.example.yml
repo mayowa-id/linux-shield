@@ -1,0 +1,13 @@
+all:
+  children:
+    linuxshield:
+      hosts:
+        rhel9-lab:
+          ansible_host: 192.0.2.10
+          ansible_user: labadmin
+          ansible_ssh_private_key_file: ~/.ssh/linuxshield_lab
+          linuxshield_zone: public
+          linuxshield_interface: ens160
+          # Set only for an intentionally configured lab service.
+          linuxshield_remove_service: ""
+          linuxshield_console_ready: false

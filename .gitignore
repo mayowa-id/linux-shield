@@ -1,0 +1,4 @@
+/inventory/hosts.yml
+/.linuxshield/
+__pycache__/
+*.retry
